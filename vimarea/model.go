@@ -93,11 +93,16 @@ type Model struct {
 	placeholder     string
 	showLineNumbers bool
 	styles          Styles
+
+	pendingCount  int
+	pendingPrefix rune
+	lastFind      findSpec
 }
 
 // Blur removes input focus from the text area.
 func (m *Model) Blur() {
 	m.focused = false
+	m.clearPending()
 }
 
 // Column returns the zero-based rune column of the cursor.
@@ -177,6 +182,7 @@ func (m *Model) SetHeight(height int) {
 // SetMode switches the editing mode and clamps the cursor for the target mode.
 func (m *Model) SetMode(mode Mode) {
 	m.mode = mode
+	m.clearPending()
 	m.buf.clampCursor(mode == ModeInsert)
 	m.syncScroll()
 }
@@ -200,6 +206,7 @@ func (m *Model) SetStyles(styles Styles) {
 // SetValue replaces the buffer contents and resets the cursor to line 0, column 0.
 func (m *Model) SetValue(s string) {
 	m.buf.setText(s)
+	m.clearPending()
 	m.buf.clampCursor(m.mode == ModeInsert)
 	m.yOffset = 0
 }
@@ -234,6 +241,8 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		if m.mode == ModeInsert {
 			m.handleInsertKey(msg)
+		} else {
+			m.handleNormalKey(msg)
 		}
 	}
 
@@ -277,6 +286,31 @@ func (m Model) activeStyle() StyleState {
 	return m.styles.Blurred
 }
 
+func (m *Model) applyMotion(res motionResult) {
+	if !res.ok {
+		return
+	}
+	m.buf.cursor = res.target
+	m.buf.clampCursor(false)
+	if !res.preserveDesired {
+		m.buf.desiredCol = m.buf.cursor.col
+	}
+}
+
+func (m *Model) clearPending() {
+	m.pendingCount = 0
+	m.pendingPrefix = 0
+}
+
+func (m *Model) consumeCount() (int, bool) {
+	if m.pendingCount == 0 {
+		return 1, false
+	}
+	c := m.pendingCount
+	m.pendingCount = 0
+	return c, true
+}
+
 func (m Model) contentWidth() int {
 	base := m.activeStyle().Base
 	frame := base.GetHorizontalFrameSize()
@@ -316,7 +350,16 @@ func (m Model) cursorShape() tea.CursorShape {
 	if m.mode == ModeInsert {
 		return m.styles.Cursor.InsertShape
 	}
+	if m.hasPendingChar() {
+		return m.styles.Cursor.PendingShape
+	}
 	return m.styles.Cursor.NormalShape
+}
+
+func (m *Model) enterInsertAtCursor() {
+	m.clearPending()
+	m.mode = ModeInsert
+	m.buf.clampCursor(true)
 }
 
 func (m *Model) exitInsertMode() {
@@ -334,6 +377,48 @@ func (m Model) gutterWidth() int {
 	}
 	digits := max(2, len(strconv.Itoa(m.buf.lineCount())))
 	return digits + 1
+}
+
+func (m *Model) handleCountDigit(key string) bool {
+	if len(key) != 1 {
+		return false
+	}
+	ch := key[0]
+	if !isASCIIDigit(ch) {
+		return false
+	}
+	if m.isLeadingZero(ch) {
+		return false
+	}
+	m.pendingCount = m.pendingCount*10 + int(ch-'0')
+	return true
+}
+
+func (m *Model) handleInsertEntry(key string) bool {
+	switch key {
+	case "i":
+		m.enterInsertAtCursor()
+	case "I":
+		m.buf.setCursor(m.buf.cursor.row, firstNonBlankCol(m.buf.lines[m.buf.cursor.row]), true)
+		m.enterInsertAtCursor()
+	case "a":
+		if m.buf.lineLen(m.buf.cursor.row) > 0 {
+			m.buf.setCursor(m.buf.cursor.row, m.buf.cursor.col+1, true)
+		}
+		m.enterInsertAtCursor()
+	case "A":
+		m.buf.setCursor(m.buf.cursor.row, m.buf.lineLen(m.buf.cursor.row), true)
+		m.enterInsertAtCursor()
+	case "o":
+		m.buf.openLineBelow()
+		m.enterInsertAtCursor()
+	case "O":
+		m.buf.openLineAbove()
+		m.enterInsertAtCursor()
+	default:
+		return false
+	}
+	return true
 }
 
 func (m *Model) handleInsertKey(msg tea.KeyPressMsg) {
@@ -377,6 +462,76 @@ func (m *Model) handleInsertNavKey(key string) bool {
 		return false
 	}
 	return true
+}
+
+func (m *Model) handleNormalKey(msg tea.KeyPressMsg) {
+	key := msg.String()
+	if isEscapeKey(key) {
+		m.clearPending()
+		return
+	}
+	if m.pendingPrefix != 0 {
+		m.handlePendingPrefix(msg)
+		return
+	}
+	if m.handleCountDigit(key) {
+		return
+	}
+	if m.handleInsertEntry(key) {
+		return
+	}
+	m.handleNormalMotion(key)
+}
+
+func (m *Model) handleNormalMotion(key string) {
+	if isMotionPrefixKey(key) {
+		m.pendingPrefix = rune(key[0])
+		return
+	}
+	count, hasCount := m.consumeCount()
+	res := m.resolveMotion(key, count, hasCount)
+	m.applyMotion(res)
+}
+
+func (m *Model) handlePendingPrefix(msg tea.KeyPressMsg) {
+	prefix := m.pendingPrefix
+	m.pendingPrefix = 0
+	count, hasCount := m.consumeCount()
+
+	if prefix == 'g' {
+		if msg.String() == "g" {
+			lineNum := 1
+			if hasCount {
+				lineNum = count
+			}
+			m.applyMotion(m.buf.motionGotoLine(lineNum))
+		}
+		return
+	}
+
+	r, ok := singleTextRune(msg)
+	if !ok {
+		return
+	}
+	spec := findSpec{kind: prefix, ch: r}
+	m.lastFind = spec
+	m.applyMotion(m.buf.motionFindChar(spec, count))
+}
+
+func (m Model) hasPendingChar() bool {
+	switch m.pendingPrefix {
+	case 'f', 'F', 't', 'T':
+		return true
+	default:
+		return false
+	}
+}
+
+func (m Model) isLeadingZero(ch byte) bool {
+	if ch != '0' {
+		return false
+	}
+	return m.pendingCount == 0
 }
 
 func (m Model) renderDisplayRow(
@@ -430,6 +585,73 @@ func (m Model) renderGutter(row displayRow, gutterWidth int, isCursorLine bool, 
 	return numStyle.Inline(true).Render(label)
 }
 
+func (m *Model) resolveBasicMotion(key string, count int) (motionResult, bool) {
+	switch key {
+	case "h", "left":
+		return m.buf.motionLeft(count), true
+	case "l", "right":
+		return m.buf.motionRight(count), true
+	case "j", "down":
+		return m.buf.motionDown(count), true
+	case "k", "up":
+		return m.buf.motionUp(count), true
+	default:
+		return motionResult{}, false
+	}
+}
+
+func (m *Model) resolveLineAndFindMotion(key string, count int, hasCount bool) motionResult {
+	switch key {
+	case "0":
+		return m.buf.motionLineStart()
+	case "^":
+		return m.buf.motionFirstNonBlank()
+	case "$":
+		return m.buf.motionLineEnd(count)
+	case "G":
+		lineNum := m.buf.lineCount()
+		if hasCount {
+			lineNum = count
+		}
+		return m.buf.motionGotoLine(lineNum)
+	case ";":
+		return m.buf.motionFindChar(m.lastFind, count)
+	case ",":
+		return m.buf.motionFindChar(m.lastFind.reversed(), count)
+	default:
+		return motionResult{}
+	}
+}
+
+func (m *Model) resolveMotion(key string, count int, hasCount bool) motionResult {
+	if res, ok := m.resolveBasicMotion(key, count); ok {
+		return res
+	}
+	if res, ok := m.resolveWordMotion(key, count); ok {
+		return res
+	}
+	return m.resolveLineAndFindMotion(key, count, hasCount)
+}
+
+func (m *Model) resolveWordMotion(key string, count int) (motionResult, bool) {
+	switch key {
+	case "w":
+		return m.buf.motionWordForward(count, false), true
+	case "W":
+		return m.buf.motionWordForward(count, true), true
+	case "b":
+		return m.buf.motionWordBackward(count, false), true
+	case "B":
+		return m.buf.motionWordBackward(count, true), true
+	case "e":
+		return m.buf.motionWordEnd(count, false), true
+	case "E":
+		return m.buf.motionWordEnd(count, true), true
+	default:
+		return motionResult{}, false
+	}
+}
+
 func (m Model) shouldRenderPlaceholder(displayIdx int) bool {
 	if displayIdx != 0 {
 		return false
@@ -461,6 +683,37 @@ func (m Model) wrapLines(contentWidth int) []displayRow {
 		rows = append(rows, wrapLine(lineIdx, line, contentWidth)...)
 	}
 	return rows
+}
+
+func isASCIIDigit(ch byte) bool {
+	if ch < '0' {
+		return false
+	}
+	return ch <= '9'
+}
+
+func isEscapeKey(key string) bool {
+	if key == "esc" {
+		return true
+	}
+	return key == "ctrl+["
+}
+
+func isMotionPrefixKey(key string) bool {
+	switch key {
+	case "g", "f", "F", "t", "T":
+		return true
+	default:
+		return false
+	}
+}
+
+func singleTextRune(msg tea.KeyPressMsg) (rune, bool) {
+	runes := []rune(msg.Text)
+	if len(runes) != 1 {
+		return 0, false
+	}
+	return runes[0], true
 }
 
 // New creates a new [Model] with default settings and applies any options.

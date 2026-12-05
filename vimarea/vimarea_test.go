@@ -184,3 +184,107 @@ func TestViewPlaceholderLineNumbersAndBorderCursorOffset(t *testing.T) {
 	assert.Equal(t, 5, cur.X)
 	assert.Equal(t, 1, cur.Y)
 }
+
+func sendKeys(m vimarea.Model, keys string) vimarea.Model {
+	return typeText(m, keys)
+}
+
+func TestNormalMotionsAndCounts(t *testing.T) {
+	t.Parallel()
+
+	sample := "  alpha, beta-gamma\nshort\n  delta epsilon"
+
+	tests := []struct {
+		name    string
+		keys    string
+		wantRow int
+		wantCol int
+	}{
+		{name: "basic right and down", keys: "5lj", wantRow: 1, wantCol: 4},
+		{name: "sticky column across short line", keys: "10ljj", wantRow: 2, wantCol: 10},
+		{name: "line start and first non-blank", keys: "$^", wantRow: 0, wantCol: 2},
+		{name: "zero moves to col 0", keys: "$0", wantRow: 0, wantCol: 0},
+		{name: "word forward w", keys: "w", wantRow: 0, wantCol: 2},
+		{name: "word forward across punct", keys: "2w", wantRow: 0, wantCol: 7},
+		{name: "WORD forward W", keys: "2W", wantRow: 0, wantCol: 9},
+		{name: "word end e", keys: "e", wantRow: 0, wantCol: 6},
+		{name: "WORD end E", keys: "E", wantRow: 0, wantCol: 7},
+		{name: "word backward b", keys: "$b", wantRow: 0, wantCol: 14},
+		{name: "WORD backward B", keys: "$B", wantRow: 0, wantCol: 9},
+		{name: "word wraps to next line", keys: "6w", wantRow: 1, wantCol: 0},
+		{name: "word backward wraps to prev line", keys: "jb", wantRow: 0, wantCol: 14},
+		{name: "G goes to last line first non-blank", keys: "G", wantRow: 2, wantCol: 2},
+		{name: "count G goes to 1-based line", keys: "2G", wantRow: 1, wantCol: 0},
+		{name: "gg goes to first line first non-blank", keys: "Ggg", wantRow: 0, wantCol: 2},
+		{name: "count gg goes to 1-based line", keys: "3gg", wantRow: 2, wantCol: 2},
+		{name: "find forward f", keys: "fa", wantRow: 0, wantCol: 2},
+		{name: "find forward count 2fa", keys: "2fa", wantRow: 0, wantCol: 6},
+		{name: "till forward t", keys: "tb", wantRow: 0, wantCol: 8},
+		{name: "find backward F", keys: "$Fa", wantRow: 0, wantCol: 15},
+		{name: "till backward T", keys: "$Ta", wantRow: 0, wantCol: 16},
+		{name: "repeat find ; and reverse ,", keys: "fa;,", wantRow: 0, wantCol: 2},
+		{name: "unmatched find leaves cursor unchanged", keys: "fz", wantRow: 0, wantCol: 0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := vimarea.New()
+			m.Focus()
+			m.SetValue(sample)
+
+			m = sendKeys(m, tc.keys)
+			assert.Equal(t, tc.wantRow, m.Line())
+			assert.Equal(t, tc.wantCol, m.Column())
+		})
+	}
+}
+
+func TestPendingFindCursorShapeAndEscCancel(t *testing.T) {
+	t.Parallel()
+
+	m := vimarea.New()
+	m.Focus()
+	m.SetValue("abcdef")
+
+	m = sendKeys(m, "f")
+	cur := m.Cursor()
+	require.NotNil(t, cur)
+	assert.Equal(t, tea.CursorUnderline, cur.Shape)
+
+	m, _ = m.Update(specialKey(tea.KeyEscape))
+	cur = m.Cursor()
+	require.NotNil(t, cur)
+	assert.Equal(t, tea.CursorBlock, cur.Shape)
+}
+
+func TestNormalInsertEntryCommands(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		initial   string
+		keys      string
+		wantValue string
+	}{
+		{name: "i before cursor", initial: "abc", keys: "liX", wantValue: "aXbc"},
+		{name: "I first non-blank", initial: "  abc", keys: "$IX", wantValue: "  Xabc"},
+		{name: "a after cursor", initial: "abc", keys: "aX", wantValue: "aXbc"},
+		{name: "A end of line", initial: "abc", keys: "AX", wantValue: "abcX"},
+		{name: "o open below", initial: "one\ntwo", keys: "omid", wantValue: "one\nmid\ntwo"},
+		{name: "O open above", initial: "one\ntwo", keys: "jOmid", wantValue: "one\nmid\ntwo"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := vimarea.New()
+			m.Focus()
+			m.SetValue(tc.initial)
+
+			m = sendKeys(m, tc.keys)
+			assert.Equal(t, vimarea.ModeInsert, m.Mode())
+			assert.Equal(t, tc.wantValue, m.Value())
+		})
+	}
+}
