@@ -288,3 +288,84 @@ func TestNormalInsertEntryCommands(t *testing.T) {
 		})
 	}
 }
+
+func TestOperatorsAndMotions(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		initial   string
+		keys      string
+		wantValue string
+		wantMode  vimarea.Mode
+	}{
+		{name: "dw deletes word and trailing space", initial: "one two three", keys: "dw", wantValue: "two three", wantMode: vimarea.ModeNormal},
+		{name: "dw on last word keeps newline", initial: "one\ntwo", keys: "dw", wantValue: "\ntwo", wantMode: vimarea.ModeNormal},
+		{name: "2dw deletes two words", initial: "one two three", keys: "2dw", wantValue: "three", wantMode: vimarea.ModeNormal},
+		{name: "d2w deletes two words", initial: "one two three", keys: "d2w", wantValue: "three", wantMode: vimarea.ModeNormal},
+		{name: "cw changes word without eating space", initial: "one two", keys: "cwONE", wantValue: "ONE two", wantMode: vimarea.ModeInsert},
+		{name: "dfx deletes through char", initial: "hello world", keys: "dfo", wantValue: " world", wantMode: vimarea.ModeNormal},
+		{name: "dtx deletes up to char", initial: "hello world", keys: "dtw", wantValue: "world", wantMode: vimarea.ModeNormal},
+		{name: "dd deletes line", initial: "one\ntwo\nthree", keys: "jdd", wantValue: "one\nthree", wantMode: vimarea.ModeNormal},
+		{name: "2dd deletes two lines", initial: "one\ntwo\nthree", keys: "2dd", wantValue: "three", wantMode: vimarea.ModeNormal},
+		{name: "cc replaces line and enters insert", initial: "one\ntwo", keys: "ccNEW", wantValue: "NEW\ntwo", wantMode: vimarea.ModeInsert},
+		{name: "dj deletes current and next line", initial: "one\ntwo\nthree", keys: "dj", wantValue: "three", wantMode: vimarea.ModeNormal},
+		{name: "dG deletes to end of buffer", initial: "one\ntwo\nthree", keys: "jdG", wantValue: "one", wantMode: vimarea.ModeNormal},
+		{name: "dgg deletes to start of buffer", initial: "one\ntwo\nthree", keys: "jdgg", wantValue: "three", wantMode: vimarea.ModeNormal},
+		{name: "dl on last char deletes it", initial: "ab", keys: "$dl", wantValue: "a", wantMode: vimarea.ModeNormal},
+		{name: "yw and p yanks and puts charwise", initial: "foo bar", keys: "yw$p", wantValue: "foo barfoo ", wantMode: vimarea.ModeNormal},
+		{name: "yy and p yanks and puts linewise below", initial: "one\ntwo", keys: "yyp", wantValue: "one\none\ntwo", wantMode: vimarea.ModeNormal},
+		{name: "yy and P puts linewise above", initial: "one\ntwo", keys: "yyP", wantValue: "one\none\ntwo", wantMode: vimarea.ModeNormal},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := vimarea.New()
+			m.Focus()
+			m.SetValue(tc.initial)
+
+			m = sendKeys(m, tc.keys)
+			assert.Equal(t, tc.wantValue, m.Value())
+			assert.Equal(t, tc.wantMode, m.Mode())
+		})
+	}
+}
+
+func TestNormalShorthandsAndPut(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		initial   string
+		keys      string
+		wantValue string
+		wantMode  vimarea.Mode
+	}{
+		{name: "x deletes char under cursor", initial: "abcd", keys: "2x", wantValue: "cd", wantMode: vimarea.ModeNormal},
+		{name: "X deletes char before cursor", initial: "abcd", keys: "$X", wantValue: "abd", wantMode: vimarea.ModeNormal},
+		{name: "D deletes to end of line", initial: "hello world", keys: "wD", wantValue: "hello ", wantMode: vimarea.ModeNormal},
+		{name: "C changes to end of line", initial: "hello world", keys: "wCvim", wantValue: "hello vim", wantMode: vimarea.ModeInsert},
+		{name: "Y yanks linewise", initial: "one\ntwo", keys: "Yp", wantValue: "one\none\ntwo", wantMode: vimarea.ModeNormal},
+		{name: "s substitutes chars", initial: "abcd", keys: "2sXY", wantValue: "XYcd", wantMode: vimarea.ModeInsert},
+		{name: "S substitutes line", initial: "one\ntwo", keys: "SNEW", wantValue: "NEW\ntwo", wantMode: vimarea.ModeInsert},
+		{name: "r replaces char with count", initial: "abcd", keys: "2rZ", wantValue: "ZZcd", wantMode: vimarea.ModeNormal},
+		{name: "J joins lines with single space", initial: "hello\n  world\n  !", keys: "J", wantValue: "hello world\n  !", wantMode: vimarea.ModeNormal},
+		{name: "3J joins three lines", initial: "a\n  b\n  c", keys: "3J", wantValue: "a b c", wantMode: vimarea.ModeNormal},
+		{name: "x then 2p puts charwise twice", initial: "abc", keys: "x2p", wantValue: "baac", wantMode: vimarea.ModeNormal},
+		{name: "x then P puts charwise before cursor", initial: "abc", keys: "$xP", wantValue: "acb", wantMode: vimarea.ModeNormal},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := vimarea.New()
+			m.Focus()
+			m.SetValue(tc.initial)
+
+			m = sendKeys(m, tc.keys)
+			assert.Equal(t, tc.wantValue, m.Value())
+			assert.Equal(t, tc.wantMode, m.Mode())
+		})
+	}
+}

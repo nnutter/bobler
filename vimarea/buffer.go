@@ -63,6 +63,68 @@ func (b *buffer) deleteAtCursor() bool {
 	return true
 }
 
+func (b *buffer) deleteCharRange(start, end pos, insert bool) string {
+	yanked := b.extractCharRange(start, end)
+	if start.row == end.row {
+		line := b.lines[start.row]
+		s := clampInt(start.col, 0, len(line))
+		e := clampInt(end.col, s, len(line))
+		b.lines[start.row] = slices.Delete(line, s, e)
+		b.setCursor(start.row, s, insert)
+		return yanked
+	}
+
+	head := slices.Clone(b.lines[start.row][:clampInt(start.col, 0, len(b.lines[start.row]))])
+	tail := b.lines[end.row][clampInt(end.col, 0, len(b.lines[end.row])):]
+	merged := append(head, tail...)
+	b.lines = slices.Replace(b.lines, start.row, end.row+1, merged)
+	b.setCursor(start.row, len(head), insert)
+	return yanked
+}
+
+func (b *buffer) deleteLines(startRow, endRow int) string {
+	yanked := b.extractLines(startRow, endRow)
+	b.lines = slices.Delete(b.lines, startRow, endRow+1)
+	if len(b.lines) == 0 {
+		b.lines = [][]rune{{}}
+	}
+	row := clampInt(startRow, 0, len(b.lines)-1)
+	b.setCursor(row, firstNonBlankCol(b.lines[row]), false)
+	return yanked
+}
+
+func (b *buffer) extractCharRange(start, end pos) string {
+	if start.row == end.row {
+		line := b.lines[start.row]
+		s := clampInt(start.col, 0, len(line))
+		e := clampInt(end.col, s, len(line))
+		return string(line[s:e])
+	}
+
+	var sb strings.Builder
+	first := b.lines[start.row]
+	sb.WriteString(string(first[clampInt(start.col, 0, len(first)):]))
+	for r := start.row + 1; r < end.row; r++ {
+		sb.WriteByte('\n')
+		sb.WriteString(string(b.lines[r]))
+	}
+	sb.WriteByte('\n')
+	last := b.lines[end.row]
+	sb.WriteString(string(last[:clampInt(end.col, 0, len(last))]))
+	return sb.String()
+}
+
+func (b *buffer) extractLines(startRow, endRow int) string {
+	var sb strings.Builder
+	for r := startRow; r <= endRow; r++ {
+		if r > startRow {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(string(b.lines[r]))
+	}
+	return sb.String()
+}
+
 func (b *buffer) findBackward(ch rune, till bool, count int) motionResult {
 	line := b.lines[b.cursor.row]
 	found := -1
@@ -167,6 +229,40 @@ func (b *buffer) isEmpty() bool {
 		return false
 	}
 	return len(b.lines[0]) == 0
+}
+
+func (b *buffer) joinLines(count int) bool {
+	joins := max(1, count-1)
+	if count == 1 {
+		joins = 1
+	}
+	if b.cursor.row+1 >= len(b.lines) {
+		return false
+	}
+
+	var joinCol int
+	for range joins {
+		if b.cursor.row+1 >= len(b.lines) {
+			break
+		}
+		joinCol = b.joinWithNextLine()
+	}
+	b.setCursor(b.cursor.row, joinCol, false)
+	return true
+}
+
+func (b *buffer) joinWithNextLine() int {
+	cur := b.lines[b.cursor.row]
+	next := trimLeadingSpaces(b.lines[b.cursor.row+1])
+
+	joinCol := len(cur)
+	if needsJoinSpace(cur, next) {
+		cur = append(cur, ' ')
+	}
+	cur = append(cur, next...)
+	b.lines[b.cursor.row] = cur
+	b.lines = slices.Delete(b.lines, b.cursor.row+1, b.cursor.row+2)
+	return joinCol
 }
 
 func (b *buffer) lastPos() pos {
@@ -390,6 +486,64 @@ func (b *buffer) prevCharPos(p pos) (int, int, bool) {
 	}
 	prevRow := p.row - 1
 	return prevRow, maxColForLine(b.lines[prevRow], false), true
+}
+
+func (b *buffer) putCharwise(text string, count int, after bool) {
+	repeated := strings.Repeat(text, count)
+	if repeated == "" {
+		return
+	}
+
+	insertCol := b.cursor.col
+	if after {
+		if b.lineLen(b.cursor.row) > 0 {
+			insertCol++
+		}
+	}
+	b.cursor.col = insertCol
+	b.insertString(repeated)
+	if b.cursor.col > 0 {
+		b.cursor.col--
+	}
+	b.clampCursor(false)
+	b.desiredCol = b.cursor.col
+}
+
+func (b *buffer) putLinewise(text string, count int, after bool) {
+	srcLines := splitRunes(text)
+	inserted := make([][]rune, 0, len(srcLines)*count)
+	for range count {
+		for _, line := range srcLines {
+			inserted = append(inserted, slices.Clone(line))
+		}
+	}
+
+	insertRow := b.cursor.row
+	if after {
+		insertRow++
+	}
+	b.lines = slices.Insert(b.lines, insertRow, inserted...)
+	b.setCursor(insertRow, firstNonBlankCol(b.lines[insertRow]), false)
+}
+
+func (b *buffer) replaceChars(ch rune, count int) bool {
+	line := b.lines[b.cursor.row]
+	endCol := b.cursor.col + count
+	if endCol > len(line) {
+		return false
+	}
+	for i := b.cursor.col; i < endCol; i++ {
+		line[i] = ch
+	}
+	b.setCursor(b.cursor.row, endCol-1, false)
+	return true
+}
+
+func (b *buffer) replaceLinesWithEmpty(startRow, endRow int) string {
+	yanked := b.extractLines(startRow, endRow)
+	b.lines = slices.Replace(b.lines, startRow, endRow+1, []rune{})
+	b.setCursor(startRow, 0, true)
+	return yanked
 }
 
 func (b *buffer) setCursor(row, col int, insert bool) {

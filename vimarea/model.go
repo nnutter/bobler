@@ -95,8 +95,11 @@ type Model struct {
 	styles          Styles
 
 	pendingCount  int
+	opCount       int
+	pendingOp     rune
 	pendingPrefix rune
 	lastFind      findSpec
+	reg           register
 }
 
 // Blur removes input focus from the text area.
@@ -286,6 +289,42 @@ func (m Model) activeStyle() StyleState {
 	return m.styles.Blurred
 }
 
+func (m *Model) applyCharwiseOperator(op rune, res motionResult) {
+	start, end := orderPositions(m.buf.cursor, res.target)
+	if res.kind == motionCharInclusive {
+		end.col = min(m.buf.lineLen(end.row), end.col+1)
+	}
+	if comparePos(start, end) == 0 {
+		if op == 'c' {
+			m.enterInsertAtCursor()
+		}
+		return
+	}
+
+	switch op {
+	case 'y':
+		m.reg = register{text: m.buf.extractCharRange(start, end)}
+		m.buf.setCursor(start.row, start.col, false)
+	case 'd':
+		m.reg = register{text: m.buf.deleteCharRange(start, end, false)}
+	case 'c':
+		m.reg = register{text: m.buf.deleteCharRange(start, end, true)}
+		m.enterInsertAtCursor()
+	}
+}
+
+func (m *Model) applyLinewiseOperator(op rune, startRow, endRow int) {
+	switch op {
+	case 'y':
+		m.reg = register{text: m.buf.extractLines(startRow, endRow), linewise: true}
+	case 'd':
+		m.reg = register{text: m.buf.deleteLines(startRow, endRow), linewise: true}
+	case 'c':
+		m.reg = register{text: m.buf.replaceLinesWithEmpty(startRow, endRow), linewise: true}
+		m.enterInsertAtCursor()
+	}
+}
+
 func (m *Model) applyMotion(res motionResult) {
 	if !res.ok {
 		return
@@ -297,8 +336,39 @@ func (m *Model) applyMotion(res motionResult) {
 	}
 }
 
+func (m *Model) applyOperatorMotion(op rune, res motionResult) {
+	if !res.ok {
+		return
+	}
+	if res.kind == motionLinewise {
+		startRow := min(m.buf.cursor.row, res.target.row)
+		endRow := max(m.buf.cursor.row, res.target.row)
+		m.applyLinewiseOperator(op, startRow, endRow)
+		return
+	}
+	m.applyCharwiseOperator(op, res)
+}
+
+func (m Model) clampOperatorWordForward(res motionResult) motionResult {
+	if !res.ok {
+		return res
+	}
+	curRow := m.buf.cursor.row
+	if res.target.row <= curRow {
+		return res
+	}
+	lineLen := m.buf.lineLen(curRow)
+	if m.buf.cursor.col >= lineLen {
+		return res
+	}
+	res.target = pos{row: curRow, col: lineLen}
+	return res
+}
+
 func (m *Model) clearPending() {
 	m.pendingCount = 0
+	m.opCount = 0
+	m.pendingOp = 0
 	m.pendingPrefix = 0
 }
 
@@ -346,6 +416,11 @@ func (m Model) cursorInDisplayRow(rows []displayRow, idx int) bool {
 	return rows[idx+1].lineIdx != row.lineIdx
 }
 
+func (m Model) cursorOnNonSpace() bool {
+	line := m.buf.lines[m.buf.cursor.row]
+	return isNonSpaceAt(line, m.buf.cursor.col, true)
+}
+
 func (m Model) cursorShape() tea.CursorShape {
 	if m.mode == ModeInsert {
 		return m.styles.Cursor.InsertShape
@@ -354,6 +429,33 @@ func (m Model) cursorShape() tea.CursorShape {
 		return m.styles.Cursor.PendingShape
 	}
 	return m.styles.Cursor.NormalShape
+}
+
+func (m *Model) deleteCharsBackward(count int) {
+	if m.buf.cursor.col == 0 {
+		return
+	}
+	end := m.buf.cursor
+	start := pos{row: end.row, col: max(0, end.col-count)}
+	yanked := m.buf.deleteCharRange(start, end, false)
+	m.reg = register{text: yanked}
+}
+
+func (m *Model) deleteCharsForward(count int, enterInsert bool) {
+	lineLen := m.buf.lineLen(m.buf.cursor.row)
+	if lineLen == 0 {
+		if enterInsert {
+			m.enterInsertAtCursor()
+		}
+		return
+	}
+	start := m.buf.cursor
+	end := pos{row: start.row, col: min(lineLen, start.col+count)}
+	yanked := m.buf.deleteCharRange(start, end, enterInsert)
+	m.reg = register{text: yanked}
+	if enterInsert {
+		m.enterInsertAtCursor()
+	}
 }
 
 func (m *Model) enterInsertAtCursor() {
@@ -391,6 +493,54 @@ func (m *Model) handleCountDigit(key string) bool {
 		return false
 	}
 	m.pendingCount = m.pendingCount*10 + int(ch-'0')
+	return true
+}
+
+func (m *Model) handleDeleteShorthand(key string) bool {
+	switch key {
+	case "x":
+		count, _ := m.consumeCount()
+		m.deleteCharsForward(count, false)
+	case "X":
+		count, _ := m.consumeCount()
+		m.deleteCharsBackward(count)
+	case "D":
+		count, _ := m.consumeCount()
+		m.applyOperatorMotion('d', m.buf.motionLineEnd(count))
+	case "C":
+		count, _ := m.consumeCount()
+		m.applyOperatorMotion('c', m.buf.motionLineEnd(count))
+	case "Y":
+		count, _ := m.consumeCount()
+		endRow := min(m.buf.lineCount()-1, m.buf.cursor.row+count-1)
+		m.applyLinewiseOperator('y', m.buf.cursor.row, endRow)
+	default:
+		return false
+	}
+	return true
+}
+
+func (m *Model) handleEditShorthand(key string) bool {
+	switch key {
+	case "s":
+		count, _ := m.consumeCount()
+		m.deleteCharsForward(count, true)
+	case "S":
+		count, _ := m.consumeCount()
+		endRow := min(m.buf.lineCount()-1, m.buf.cursor.row+count-1)
+		m.applyLinewiseOperator('c', m.buf.cursor.row, endRow)
+	case "J":
+		count, _ := m.consumeCount()
+		m.buf.joinLines(count)
+	case "p":
+		count, _ := m.consumeCount()
+		m.putRegister(count, true)
+	case "P":
+		count, _ := m.consumeCount()
+		m.putRegister(count, false)
+	default:
+		return false
+	}
 	return true
 }
 
@@ -477,6 +627,16 @@ func (m *Model) handleNormalKey(msg tea.KeyPressMsg) {
 	if m.handleCountDigit(key) {
 		return
 	}
+	if m.pendingOp != 0 {
+		m.handleOperatorMotion(key)
+		return
+	}
+	if m.handleOperatorStart(key) {
+		return
+	}
+	if m.handleNormalShorthand(key) {
+		return
+	}
 	if m.handleInsertEntry(key) {
 		return
 	}
@@ -493,34 +653,85 @@ func (m *Model) handleNormalMotion(key string) {
 	m.applyMotion(res)
 }
 
+func (m *Model) handleNormalShorthand(key string) bool {
+	if m.handleDeleteShorthand(key) {
+		return true
+	}
+	return m.handleEditShorthand(key)
+}
+
+func (m *Model) handleOperatorMotion(key string) {
+	if isMotionPrefixKey(key) {
+		m.pendingPrefix = rune(key[0])
+		return
+	}
+
+	op := m.pendingOp
+	motionCount, hasMotionCount := m.consumeCount()
+	totalCount := max(1, m.opCount) * motionCount
+	hasCount := m.hasAnyCount(hasMotionCount)
+	m.clearPending()
+
+	if isRepeatedOperator(key, op) {
+		m.applyLinewiseOperator(op, m.buf.cursor.row, min(m.buf.lineCount()-1, m.buf.cursor.row+totalCount-1))
+		return
+	}
+
+	res := m.resolveOperatorMotion(op, key, totalCount, hasCount)
+	m.applyOperatorMotion(op, res)
+}
+
+func (m *Model) handleOperatorStart(key string) bool {
+	switch key {
+	case "d", "c", "y":
+		m.opCount, _ = m.consumeCount()
+		m.pendingOp = rune(key[0])
+		return true
+	case "r":
+		m.pendingPrefix = 'r'
+		return true
+	default:
+		return false
+	}
+}
+
 func (m *Model) handlePendingPrefix(msg tea.KeyPressMsg) {
 	prefix := m.pendingPrefix
 	m.pendingPrefix = 0
+	op := m.pendingOp
+	opCount := m.opCount
 	count, hasCount := m.consumeCount()
+	m.clearPending()
 
-	if prefix == 'g' {
-		if msg.String() == "g" {
-			lineNum := 1
-			if hasCount {
-				lineNum = count
-			}
-			m.applyMotion(m.buf.motionGotoLine(lineNum))
+	if prefix == 'r' {
+		if r, ok := singleTextRune(msg); ok {
+			m.buf.replaceChars(r, count)
 		}
 		return
 	}
 
-	r, ok := singleTextRune(msg)
-	if !ok {
+	totalCount := max(1, opCount) * count
+	res := m.resolvePrefixedMotion(prefix, msg, totalCount, hasCombinedCount(hasCount, opCount))
+	if op != 0 {
+		m.applyOperatorMotion(op, res)
 		return
 	}
-	spec := findSpec{kind: prefix, ch: r}
-	m.lastFind = spec
-	m.applyMotion(m.buf.motionFindChar(spec, count))
+	m.applyMotion(res)
+}
+
+func (m Model) hasAnyCount(hasMotionCount bool) bool {
+	if hasMotionCount {
+		return true
+	}
+	return m.opCount > 1
 }
 
 func (m Model) hasPendingChar() bool {
+	if m.pendingOp != 0 {
+		return true
+	}
 	switch m.pendingPrefix {
-	case 'f', 'F', 't', 'T':
+	case 'r', 'f', 'F', 't', 'T':
 		return true
 	default:
 		return false
@@ -532,6 +743,17 @@ func (m Model) isLeadingZero(ch byte) bool {
 		return false
 	}
 	return m.pendingCount == 0
+}
+
+func (m *Model) putRegister(count int, after bool) {
+	if m.reg.isEmpty() {
+		return
+	}
+	if m.reg.linewise {
+		m.buf.putLinewise(m.reg.text, count, after)
+		return
+	}
+	m.buf.putCharwise(m.reg.text, count, after)
 }
 
 func (m Model) renderDisplayRow(
@@ -633,6 +855,46 @@ func (m *Model) resolveMotion(key string, count int, hasCount bool) motionResult
 	return m.resolveLineAndFindMotion(key, count, hasCount)
 }
 
+func (m *Model) resolveOperatorMotion(op rune, key string, count int, hasCount bool) motionResult {
+	if isRightMotionKey(key) {
+		lineLen := m.buf.lineLen(m.buf.cursor.row)
+		return motionResult{
+			target: pos{row: m.buf.cursor.row, col: min(lineLen, m.buf.cursor.col+count)},
+			kind:   motionCharExclusive,
+			ok:     true,
+		}
+	}
+	if isChangeWord(op, key) && m.cursorOnNonSpace() {
+		return m.buf.motionWordEnd(count, key == "W")
+	}
+	res := m.resolveMotion(key, count, hasCount)
+	if isWordForwardKey(key) {
+		res = m.clampOperatorWordForward(res)
+	}
+	return res
+}
+
+func (m *Model) resolvePrefixedMotion(prefix rune, msg tea.KeyPressMsg, count int, hasCount bool) motionResult {
+	if prefix == 'g' {
+		if msg.String() != "g" {
+			return motionResult{}
+		}
+		lineNum := 1
+		if hasCount {
+			lineNum = count
+		}
+		return m.buf.motionGotoLine(lineNum)
+	}
+
+	r, ok := singleTextRune(msg)
+	if !ok {
+		return motionResult{}
+	}
+	spec := findSpec{kind: prefix, ch: r}
+	m.lastFind = spec
+	return m.buf.motionFindChar(spec, count)
+}
+
 func (m *Model) resolveWordMotion(key string, count int) (motionResult, bool) {
 	switch key {
 	case "w":
@@ -683,6 +945,41 @@ func (m Model) wrapLines(contentWidth int) []displayRow {
 		rows = append(rows, wrapLine(lineIdx, line, contentWidth)...)
 	}
 	return rows
+}
+
+func isChangeWord(op rune, key string) bool {
+	if op != 'c' {
+		return false
+	}
+	return isWordForwardKey(key)
+}
+
+func isRepeatedOperator(key string, op rune) bool {
+	if len(key) != 1 {
+		return false
+	}
+	return rune(key[0]) == op
+}
+
+func isRightMotionKey(key string) bool {
+	if key == "l" {
+		return true
+	}
+	return key == "right"
+}
+
+func hasCombinedCount(hasCount bool, opCount int) bool {
+	if hasCount {
+		return true
+	}
+	return opCount > 1
+}
+
+func isWordForwardKey(key string) bool {
+	if key == "w" {
+		return true
+	}
+	return key == "W"
 }
 
 func isASCIIDigit(ch byte) bool {
