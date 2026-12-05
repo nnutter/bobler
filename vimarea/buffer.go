@@ -46,6 +46,14 @@ func (b *buffer) clampCursor(insert bool) {
 	b.cursor.col = clampInt(b.cursor.col, 0, maxCol)
 }
 
+func (b *buffer) cloneLines() [][]rune {
+	out := make([][]rune, len(b.lines))
+	for i, line := range b.lines {
+		out[i] = slices.Clone(line)
+	}
+	return out
+}
+
 func (b *buffer) deleteAtCursor() bool {
 	b.clampCursor(true)
 	line := b.lines[b.cursor.row]
@@ -546,6 +554,20 @@ func (b *buffer) replaceLinesWithEmpty(startRow, endRow int) string {
 	return yanked
 }
 
+func (b *buffer) restore(snap snapshot) {
+	lines := make([][]rune, len(snap.lines))
+	for i, line := range snap.lines {
+		lines[i] = slices.Clone(line)
+	}
+	if len(lines) == 0 {
+		lines = [][]rune{{}}
+	}
+	b.lines = lines
+	b.cursor = snap.cursor
+	b.clampCursor(false)
+	b.desiredCol = b.cursor.col
+}
+
 func (b *buffer) setCursor(row, col int, insert bool) {
 	b.cursor = pos{row: row, col: col}
 	b.clampCursor(insert)
@@ -564,6 +586,13 @@ func (b *buffer) setText(s string) {
 	b.lines = lines
 	b.cursor = pos{}
 	b.desiredCol = 0
+}
+
+func (b *buffer) snapshot() snapshot {
+	return snapshot{
+		lines:  b.cloneLines(),
+		cursor: b.cursor,
+	}
 }
 
 func (b *buffer) stepWordBackward(p pos, bigWord bool) pos {

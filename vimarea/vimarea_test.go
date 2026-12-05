@@ -369,3 +369,118 @@ func TestNormalShorthandsAndPut(t *testing.T) {
 		})
 	}
 }
+
+func ctrlKey(r rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg(tea.Key{Code: r, Mod: tea.ModCtrl})
+}
+
+func TestUndoRedoCoalescingAndCounts(t *testing.T) {
+	t.Parallel()
+
+	m := vimarea.New()
+	m.Focus()
+	m.SetValue("one two three")
+
+	// Normal mutation 1: delete word.
+	m = sendKeys(m, "dw")
+	assert.Equal(t, "two three", m.Value())
+
+	// Insert session coalesces into one undo step.
+	m = sendKeys(m, "iNEW ")
+	m, _ = m.Update(specialKey(tea.KeyEscape))
+	assert.Equal(t, "NEW two three", m.Value())
+
+	// Empty Insert session should not push a no-op undo entry.
+	m = sendKeys(m, "i")
+	m, _ = m.Update(specialKey(tea.KeyEscape))
+
+	// Change operator + typing coalesces into one undo step.
+	m = sendKeys(m, "0cwALT")
+	m, _ = m.Update(specialKey(tea.KeyEscape))
+	assert.Equal(t, "ALT two three", m.Value())
+
+	// Undo 1 restores pre-cw state.
+	m = sendKeys(m, "u")
+	assert.Equal(t, "NEW two three", m.Value())
+
+	// 2u undoes both the Insert session and the earlier dw.
+	m = sendKeys(m, "2u")
+	assert.Equal(t, "one two three", m.Value())
+
+	// 2ctrl+r redoes two steps.
+	m = sendKeys(m, "2")
+	m, _ = m.Update(ctrlKey('r'))
+	assert.Equal(t, "NEW two three", m.Value())
+
+	// New edit clears the redo stack.
+	m = sendKeys(m, "x")
+	afterEdit := m.Value()
+	m, _ = m.Update(ctrlKey('r'))
+	assert.Equal(t, afterEdit, m.Value())
+}
+
+func FuzzUpdate(f *testing.F) {
+	f.Add([]byte("ihello\nworld\x1bddp2u\x12cwfoo\x1b"))
+	f.Add([]byte("3ddyy2pJ2rZfa;,$0^ggG"))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		m := vimarea.New(vimarea.WithWidth(10), vimarea.WithHeight(4))
+		m.Focus()
+
+		for _, b := range data {
+			m = feedFuzzByte(m, b)
+			assertInvariants(t, m)
+		}
+	})
+}
+
+func feedFuzzByte(m vimarea.Model, b byte) vimarea.Model {
+	switch b {
+	case 0x1b:
+		m, _ = m.Update(specialKey(tea.KeyEscape))
+	case '\n':
+		m, _ = m.Update(specialKey(tea.KeyEnter))
+	case 0x08, 0x7f:
+		m, _ = m.Update(specialKey(tea.KeyBackspace))
+	case 0x12:
+		m, _ = m.Update(ctrlKey('r'))
+	default:
+		if isPrintableASCII(b) {
+			r := rune(b)
+			m, _ = m.Update(keyPress(r, string(r)))
+		}
+	}
+	return m
+}
+
+func isPrintableASCII(b byte) bool {
+	if b < 0x20 {
+		return false
+	}
+	return b <= 0x7e
+}
+
+func assertInvariants(t *testing.T, m vimarea.Model) {
+	t.Helper()
+
+	require.GreaterOrEqual(t, m.LineCount(), 1)
+	require.GreaterOrEqual(t, m.Line(), 0)
+	require.Less(t, m.Line(), m.LineCount())
+	require.GreaterOrEqual(t, m.Column(), 0)
+
+	lines := strings.Split(m.Value(), "\n")
+	require.Len(t, lines, m.LineCount())
+	lineRunes := len([]rune(lines[m.Line()]))
+	if m.Mode() == vimarea.ModeInsert {
+		require.LessOrEqual(t, m.Column(), lineRunes)
+	} else {
+		require.LessOrEqual(t, m.Column(), max(0, lineRunes-1))
+	}
+
+	_ = m.View()
+	cur := m.Cursor()
+	require.NotNil(t, cur)
+	require.GreaterOrEqual(t, cur.X, 0)
+	require.GreaterOrEqual(t, cur.Y, 0)
+	require.Less(t, cur.Y, m.Height())
+}

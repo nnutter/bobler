@@ -94,12 +94,14 @@ type Model struct {
 	showLineNumbers bool
 	styles          Styles
 
-	pendingCount  int
-	opCount       int
-	pendingOp     rune
-	pendingPrefix rune
-	lastFind      findSpec
-	reg           register
+	pendingCount       int
+	opCount            int
+	pendingOp          rune
+	pendingPrefix      rune
+	lastFind           findSpec
+	reg                register
+	hist               history
+	insertSessionDirty bool
 }
 
 // Blur removes input focus from the text area.
@@ -186,6 +188,7 @@ func (m *Model) SetHeight(height int) {
 func (m *Model) SetMode(mode Mode) {
 	m.mode = mode
 	m.clearPending()
+	m.insertSessionDirty = false
 	m.buf.clampCursor(mode == ModeInsert)
 	m.syncScroll()
 }
@@ -210,6 +213,8 @@ func (m *Model) SetStyles(styles Styles) {
 func (m *Model) SetValue(s string) {
 	m.buf.setText(s)
 	m.clearPending()
+	m.hist.clear()
+	m.insertSessionDirty = false
 	m.buf.clampCursor(m.mode == ModeInsert)
 	m.yOffset = 0
 }
@@ -239,7 +244,10 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.PasteMsg:
 		if m.mode == ModeInsert {
-			m.buf.insertString(msg.Content)
+			if msg.Content != "" {
+				m.recordInsertEdit()
+				m.buf.insertString(msg.Content)
+			}
 		}
 	case tea.KeyPressMsg:
 		if m.mode == ModeInsert {
@@ -306,10 +314,12 @@ func (m *Model) applyCharwiseOperator(op rune, res motionResult) {
 		m.reg = register{text: m.buf.extractCharRange(start, end)}
 		m.buf.setCursor(start.row, start.col, false)
 	case 'd':
+		m.hist.record(m.buf.snapshot())
 		m.reg = register{text: m.buf.deleteCharRange(start, end, false)}
 	case 'c':
+		m.hist.record(m.buf.snapshot())
 		m.reg = register{text: m.buf.deleteCharRange(start, end, true)}
-		m.enterInsertAtCursor()
+		m.enterInsertAfterEdit()
 	}
 }
 
@@ -318,10 +328,12 @@ func (m *Model) applyLinewiseOperator(op rune, startRow, endRow int) {
 	case 'y':
 		m.reg = register{text: m.buf.extractLines(startRow, endRow), linewise: true}
 	case 'd':
+		m.hist.record(m.buf.snapshot())
 		m.reg = register{text: m.buf.deleteLines(startRow, endRow), linewise: true}
 	case 'c':
+		m.hist.record(m.buf.snapshot())
 		m.reg = register{text: m.buf.replaceLinesWithEmpty(startRow, endRow), linewise: true}
-		m.enterInsertAtCursor()
+		m.enterInsertAfterEdit()
 	}
 }
 
@@ -347,6 +359,26 @@ func (m *Model) applyOperatorMotion(op rune, res motionResult) {
 		return
 	}
 	m.applyCharwiseOperator(op, res)
+}
+
+func (m *Model) applyRedo(count int) {
+	for range count {
+		snap, ok := m.hist.redo(m.buf.snapshot())
+		if !ok {
+			return
+		}
+		m.buf.restore(snap)
+	}
+}
+
+func (m *Model) applyUndo(count int) {
+	for range count {
+		snap, ok := m.hist.undo(m.buf.snapshot())
+		if !ok {
+			return
+		}
+		m.buf.restore(snap)
+	}
 }
 
 func (m Model) clampOperatorWordForward(res motionResult) motionResult {
@@ -435,6 +467,7 @@ func (m *Model) deleteCharsBackward(count int) {
 	if m.buf.cursor.col == 0 {
 		return
 	}
+	m.hist.record(m.buf.snapshot())
 	end := m.buf.cursor
 	start := pos{row: end.row, col: max(0, end.col-count)}
 	yanked := m.buf.deleteCharRange(start, end, false)
@@ -449,23 +482,33 @@ func (m *Model) deleteCharsForward(count int, enterInsert bool) {
 		}
 		return
 	}
+	m.hist.record(m.buf.snapshot())
 	start := m.buf.cursor
 	end := pos{row: start.row, col: min(lineLen, start.col+count)}
 	yanked := m.buf.deleteCharRange(start, end, enterInsert)
 	m.reg = register{text: yanked}
 	if enterInsert {
-		m.enterInsertAtCursor()
+		m.enterInsertAfterEdit()
 	}
+}
+
+func (m *Model) enterInsertAfterEdit() {
+	m.clearPending()
+	m.mode = ModeInsert
+	m.insertSessionDirty = true
+	m.buf.clampCursor(true)
 }
 
 func (m *Model) enterInsertAtCursor() {
 	m.clearPending()
 	m.mode = ModeInsert
+	m.insertSessionDirty = false
 	m.buf.clampCursor(true)
 }
 
 func (m *Model) exitInsertMode() {
 	m.mode = ModeNormal
+	m.insertSessionDirty = false
 	if m.buf.cursor.col > 0 {
 		m.buf.cursor.col--
 	}
@@ -531,13 +574,22 @@ func (m *Model) handleEditShorthand(key string) bool {
 		m.applyLinewiseOperator('c', m.buf.cursor.row, endRow)
 	case "J":
 		count, _ := m.consumeCount()
-		m.buf.joinLines(count)
+		snap := m.buf.snapshot()
+		if m.buf.joinLines(count) {
+			m.hist.record(snap)
+		}
 	case "p":
 		count, _ := m.consumeCount()
 		m.putRegister(count, true)
 	case "P":
 		count, _ := m.consumeCount()
 		m.putRegister(count, false)
+	case "u":
+		count, _ := m.consumeCount()
+		m.applyUndo(count)
+	case "ctrl+r":
+		count, _ := m.consumeCount()
+		m.applyRedo(count)
 	default:
 		return false
 	}
@@ -560,11 +612,13 @@ func (m *Model) handleInsertEntry(key string) bool {
 		m.buf.setCursor(m.buf.cursor.row, m.buf.lineLen(m.buf.cursor.row), true)
 		m.enterInsertAtCursor()
 	case "o":
+		m.hist.record(m.buf.snapshot())
 		m.buf.openLineBelow()
-		m.enterInsertAtCursor()
+		m.enterInsertAfterEdit()
 	case "O":
+		m.hist.record(m.buf.snapshot())
 		m.buf.openLineAbove()
-		m.enterInsertAtCursor()
+		m.enterInsertAfterEdit()
 	default:
 		return false
 	}
@@ -580,15 +634,18 @@ func (m *Model) handleInsertKey(msg tea.KeyPressMsg) {
 	case "esc", "ctrl+[":
 		m.exitInsertMode()
 	case "enter":
+		m.recordInsertEdit()
 		m.buf.insertNewline()
 	case "backspace", "ctrl+h":
-		m.buf.backspace()
+		m.insertDelete(false)
 	case "delete":
-		m.buf.deleteAtCursor()
+		m.insertDelete(true)
 	case "tab":
+		m.recordInsertEdit()
 		m.buf.insertRunes([]rune{'\t'})
 	default:
 		if msg.Text != "" {
+			m.recordInsertEdit()
 			m.buf.insertRunes([]rune(msg.Text))
 		}
 	}
@@ -705,7 +762,10 @@ func (m *Model) handlePendingPrefix(msg tea.KeyPressMsg) {
 
 	if prefix == 'r' {
 		if r, ok := singleTextRune(msg); ok {
-			m.buf.replaceChars(r, count)
+			snap := m.buf.snapshot()
+			if m.buf.replaceChars(r, count) {
+				m.hist.record(snap)
+			}
 		}
 		return
 	}
@@ -738,6 +798,19 @@ func (m Model) hasPendingChar() bool {
 	}
 }
 
+func (m *Model) insertDelete(forward bool) {
+	snap := m.buf.snapshot()
+	var changed bool
+	if forward {
+		changed = m.buf.deleteAtCursor()
+	} else {
+		changed = m.buf.backspace()
+	}
+	if changed {
+		m.recordInsertSnapshot(snap)
+	}
+}
+
 func (m Model) isLeadingZero(ch byte) bool {
 	if ch != '0' {
 		return false
@@ -749,11 +822,28 @@ func (m *Model) putRegister(count int, after bool) {
 	if m.reg.isEmpty() {
 		return
 	}
+	m.hist.record(m.buf.snapshot())
 	if m.reg.linewise {
 		m.buf.putLinewise(m.reg.text, count, after)
 		return
 	}
 	m.buf.putCharwise(m.reg.text, count, after)
+}
+
+func (m *Model) recordInsertEdit() {
+	if m.insertSessionDirty {
+		return
+	}
+	m.hist.record(m.buf.snapshot())
+	m.insertSessionDirty = true
+}
+
+func (m *Model) recordInsertSnapshot(snap snapshot) {
+	if m.insertSessionDirty {
+		return
+	}
+	m.hist.record(snap)
+	m.insertSessionDirty = true
 }
 
 func (m Model) renderDisplayRow(
